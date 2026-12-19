@@ -64,7 +64,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.drop
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -279,6 +282,7 @@ fun ChatScreen(
     deleteChat: () -> Unit,
     navigate: (String) -> Unit,
 ) {
+    androidx.compose.runtime.SideEffect { dev.taskdesk.mobile.ChatPerf.composed(dev.taskdesk.mobile.ChatPerf.Scope.CHAT) }
     val ctx = LocalContext.current
     val p = LocalPalette.current
     // Hoist nullable properties into plain locals so remember/LaunchedEffect varargs stay flat for Kotlin K2 DFA.
@@ -306,7 +310,9 @@ fun ChatScreen(
     var cancelled by remember(taskId) { mutableStateOf(emptySet<String>()) }
     // A Bot takeover card is only for the person it is offered to (Cards.proposalShown); for everyone else it is not shown.
     val rowsAll = remember(events, dockCardId, picks, cancelled, me) {
-        orderPastCards(shownEvents(events).filter { it.id != dockCardId && it.id !in picks && it.hidden == null && it.id !in cancelled && (it.kind != "ask" || Cards.proposalShown(it.proposal, me)) })
+        dev.taskdesk.mobile.ChatPerf.derive {
+            orderPastCards(shownEvents(events).filter { it.id != dockCardId && it.id !in picks && it.hidden == null && it.id !in cancelled && (it.kind != "ask" || Cards.proposalShown(it.proposal, me)) })
+        }
     }
     // Tool calls and commands in a row show as one group (ToolGroups.kt, ui/ToolSteps.kt): the run's first row stands for it.
     val toolRuns = remember(rowsAll) { ToolGroups.runs(rowsAll) }
@@ -337,8 +343,14 @@ fun ChatScreen(
     // The draft and its quote are kept per task on this phone (Drafts.kt): leaving the task or the app keeps them.
     // A fork's draft lists the message's files (Store `branch`): they show as tiles.
     val opened = remember(taskId) { Attachments.restore(if (taskId != null) Drafts.get(ctx, taskId) else "") }
-    var draft by remember(taskId) { mutableStateOf(opened.first) }
-    LaunchedEffect(taskId, draft) { if (taskId != null) Drafts.set(ctx, taskId, draft) }
+    // Held here, read only by the reply box and in callbacks (DraftBox): typing never recomposes the chat itself.
+    val draftBox = remember(taskId) { DraftBox(opened.first) }
+    var draft by draftBox::text
+    LaunchedEffect(draftBox) {
+        if (taskId != null) snapshotFlow { draftBox.text }.drop(1).collect { Drafts.set(ctx, taskId, it) }
+    }
+    // The last keystroke before the chat closes, in case its frame never reached the flow above.
+    DisposableEffect(draftBox) { onDispose { if (taskId != null) Drafts.set(ctx, taskId, draftBox.text) } }
     var menu by remember { mutableStateOf(false) }
     var details by remember(boxId) { mutableStateOf(false) }
     var terminal by remember(boxId) { mutableStateOf<Map<String, Any?>?>(null) }
@@ -401,7 +413,7 @@ fun ChatScreen(
     var remindAt by remember { mutableStateOf(false) }
     var sendingNow by remember(taskId) { mutableStateOf(emptySet<String>()) }
     var voiceBusy by remember(taskId) { mutableStateOf(emptySet<String>()) }
-    val outbox by VoiceOutbox.items.collectAsState()
+    val outbox by VoiceOutbox.items.collectAsStateWithLifecycle()
     val unsent = if (taskId != null) outbox.filter { it.taskId == taskId && it.newTask == null && !it.sent } else emptyList()
     val scope = rememberCoroutineScope()
     val boxFocus = remember { FocusRequester() }
@@ -456,7 +468,8 @@ fun ChatScreen(
     var rewind by remember(boxId) { mutableStateOf<ChatEvent?>(null) }
     var choosing by remember(boxId) { mutableStateOf(false) }
     val checkpoints = remember(events, taskProvider) { if (task == null) emptyList() else events.filter { ChatHistory.checkpoint(task, it) }.asReversed() }
-    val slash = editable && quote == null && files.isEmpty() && draft.startsWith("/")
+    // Follows the text only through this one answer: the chat recomposes when it flips, not on each keystroke.
+    val slash by remember(editable) { derivedStateOf { editable && quoteWho == null && files.isEmpty() && draftBox.text.startsWith("/") } }
     var commands by remember(boxId) { mutableStateOf<List<ChatHistory.Command>?>(null) }
     var slashError by remember(boxId) { mutableStateOf<String?>(null) }
     LaunchedEffect(slash, boxId) {
@@ -798,7 +811,7 @@ fun ChatScreen(
                     commands = commands,
                     onPickCommand = ::pick,
                     dock = dock,
-                    draft = draft,
+                    draft = draftBox,
                     onDraft = { next ->
                         val grew = next.length == draft.length + 1
                         draft = next
@@ -1445,7 +1458,7 @@ private fun ChatBottomBar(
     commands: List<ChatHistory.Command>?,
     onPickCommand: (ChatHistory.Command) -> Unit,
     dock: dev.taskdesk.mobile.Dock,
-    draft: String,
+    draft: DraftBox,
     onDraft: (String) -> Unit,
     files: List<android.net.Uri>,
     onFiles: (List<android.net.Uri>) -> Unit,
@@ -1476,12 +1489,12 @@ private fun ChatBottomBar(
         }
         if (slash) {
             slashError?.let { Text(it, color = p.danger, modifier = Modifier.padding(horizontal = 16.dp)) }
-            ChatCommandMenu(ChatHistory.matches(draft, commands.orEmpty()), onPickCommand)
+            ChatCommandMenu(ChatHistory.matches(draft.text, commands.orEmpty()), onPickCommand)
         }
-        ReplyBox(
+        ChatReplyBox(draft) { text -> ReplyBox(
             placeholder = if (cardTarget != null) tr("Your question or instructions for the card…")
             else dock.ask?.let { a -> a.input?.placeholder ?: tr("Answer") } ?: tr("Reply"),
-            text = draft,
+            text = text,
             onText = onDraft,
             files = files,
             onFiles = onFiles,
@@ -1496,9 +1509,13 @@ private fun ChatBottomBar(
             onInsertRef = onInsertRef,
             onRemoveImage = onRemoveImage,
             modelTrigger = modelTrigger,
-        )
+        ) }
     }
 }
+
+/** The one place the chat's reply box reads its text: a keystroke recomposes this scope and the box, nothing above. */
+@Composable
+private fun ChatReplyBox(draft: DraftBox, content: @Composable (String) -> Unit) = content(draft.text)
 
 @Composable
 private fun ChatEventItem(

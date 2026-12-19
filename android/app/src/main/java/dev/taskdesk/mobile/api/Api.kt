@@ -1,5 +1,6 @@
 package dev.taskdesk.mobile.api
 
+import dev.taskdesk.mobile.ChatPerf
 import dev.taskdesk.mobile.ErrorLog
 import dev.taskdesk.mobile.MeshNode
 import dev.taskdesk.mobile.Pairing
@@ -291,14 +292,21 @@ class Api(private val pairing: Pairing) {
 
     /** The whole chat, decoded off the main thread: the poll calls it from the main dispatcher, and a long chat's JSON
      *  took several frames there on every load (the open chat stuttered while the agent worked). */
-    suspend fun events(id: String, folded: Boolean = false): List<ChatEvent> {
-        val text = send("/api/tasks/$id/events" + if (folded) "?folded=1" else "")
-        return withContext(Dispatchers.Default) { json.decodeFromString(ListSerializer(ChatEvent.serializer()), text) }
+    suspend fun events(id: String, folded: Boolean = false): List<ChatEvent> = events(id, folded, etag = null).first!!
+    /** The open chat's poll, like the iPhone's `API.events(_:etag:)`: `etag` is the chat the app has, and an unchanged
+     *  chat answers 304 (the events routes answer through jsonVersioned, web `routes/tasks.ts` and the phone listener
+     *  `mobile.ts`): null events then, nothing downloaded and nothing decoded. Returns the events (null for a 304) and
+     *  the ETag of what the server has. */
+    suspend fun events(id: String, folded: Boolean, etag: String?): Pair<List<ChatEvent>?, String?> {
+        val seen = mutableMapOf<String, String>()
+        val text = sendRaw("/api/tasks/$id/events" + if (folded) "?folded=1" else "", "GET", null, ifNoneMatch = etag, seen = seen)
+        if (seen["status"] == "304") return null to (seen["etag"] ?: etag)
+        return withContext(Dispatchers.Default) { ChatPerf.decode { json.decodeFromString(ListSerializer(ChatEvent.serializer()), text) } } to seen["etag"]
     }
     /** The hidden events of one server-folded finished turn (loaded on demand when the user expands the fold). */
     suspend fun foldEvents(id: String, fold: String): List<ChatEvent> {
         val text = send("/api/tasks/$id/events?fold=" + enc(fold))
-        return withContext(Dispatchers.Default) { json.decodeFromString(ListSerializer(ChatEvent.serializer()), text) }
+        return withContext(Dispatchers.Default) { ChatPerf.decode { json.decodeFromString(ListSerializer(ChatEvent.serializer()), text) } }
     }
     /** One tool step's raw JSON input for "Copy the input as JSON" (mobile.ts slimEvents omits large inputs). */
     suspend fun toolInput(taskId: String, eventId: String): String {
