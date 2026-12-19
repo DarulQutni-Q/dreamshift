@@ -29,6 +29,7 @@ import { quietInPage } from "./quiet.ts";
 import { isTyping } from "./typing.ts";
 import { t, useT, useTN } from "./i18n.ts";
 import { localBrowserAddress, localBrowserFailure, restartAsk } from "./localbrowser.ts";
+import { claudeSignInPage, isArtifact } from "./artifacts.ts";
 import { devFixAsk, devServerFor, devStartTarget, isNotListeningDetail, logTail, shareErrorDetail, type DevServer } from "./devservers.ts";
 
 /** A picked element for a task's reply box (Chat listens): `{ taskId, pick, file }`, `file` its screenshot or null. */
@@ -106,10 +107,7 @@ function ChromeSignIn({ onDone }: { onDone: (profile: string) => void }) {
   );
 }
 
-const ARTIFACT_RE =
-  /^https:\/\/(?:claude\.ai\/(?:artifact|artifacts|public\/artifacts)\/|(?:[\w-]+\.)?claude\.site\/artifacts?\/)[\w-]+/i;
-
-export const isArtifact = (url: string) => ARTIFACT_RE.test(url);
+export { isArtifact };
 
 /** In an <iframe> (not the desktop app's webview): a task's files everywhere, share links in a browser. */
 /** A share link of the server (server/meshshare.ts) on this page's own origin: `/s/<id>/`, which the server sends on to
@@ -744,7 +742,15 @@ export function ArtifactPane({ preview: given, onClose, hidden, onFail, onLoadin
     };
     const onTitle = (e: Event) => {
       const t = String((e as Event & { title?: string }).title ?? "");
-      const login = /anmeld|log ?in|sign ?in/i.test(t);
+      let at = "";
+      try {
+        at = wv.getURL();
+      } catch {
+        // not attached yet
+      }
+      // Only a claude.ai artifact (or a claude.ai page) asks for the claude.ai sign-in; any other site's sign-in page
+      // (a Google sign-in of the person's own app) is that site's own business.
+      const login = claudeSignInPage(t, preview.url, at);
       setSignIn(login);
       if (t && !login && !/^claude( artifact)?$/i.test(t.trim())) setTitle(t.replace(/\s*[|–-]\s*Claude$/, ""));
     };
